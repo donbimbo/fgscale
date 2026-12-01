@@ -86,6 +86,12 @@ class CaptureService : Service() {
     private var multiplierChanges = 0
     private var lastPushErrorLog = 0L
 
+    // Capture watchdog state (see maybeRecoverCapture).
+    private var recoverAttempts = 0
+    private var lastRecoverAt = 0L
+    private var zeroSourceTicks = 0
+    private var zeroOutputTicks = 0
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             mainHandler.post {
@@ -334,7 +340,12 @@ class CaptureService : Service() {
 
         val now = SystemClock.elapsedRealtime()
         val unique = runCatching { NativeBridge.getUniqueCaptureCount() }.getOrDefault(lastUnique)
-        if (unique != lastUnique) {
+        if (lastUnique < 0L) {
+            // Baseline right after (re)starting the engine: the native counter restarts
+            // at 0, which is not a real "captures resumed" event.
+            lastUnique = unique
+            lastAdvance = now
+        } else if (unique != lastUnique) {
             lastUnique = unique
             lastAdvance = now
             if (starved) {
@@ -342,23 +353,33 @@ class CaptureService : Service() {
                 overlay?.setStarved(false)
                 LogBus.log("captures resumed (unique=$unique)")
             }
-        } else if (!starved && now - lastAdvance >= STARVE_TIMEOUT_MS) {
-            starved = true
-            overlay?.setStarved(true)
-            LogBus.log("overlay hidden: no new frames for ${(now - lastAdvance) / 1000}s (game closed, paused or static)")
+        } else {
+            val silentMs = now - lastAdvance
+            if (silentMs >= RECOVER_AFTER_MS) maybeRecoverCapture(now, silentMs)
+            if (!starved && silentMs >= STARVE_TIMEOUT_MS) {
+                starved = true
+                overlay?.setStarved(true)
+                LogBus.log("overlay hidden: no new frames for ${silentMs / 1000}s (game closed, paused, static or capture stalled)")
+            }
         }
+        if (recoverAttempts > 0 && now - lastRecoverAt >= RECOVER_RESET_MS && now - lastAdvance < 1000L) {
+            recoverAttempts = 0
+        }
+        val silent = now - lastAdvance >= RECOVER_AFTER_MS
 
         val generated = runCatching { NativeBridge.getGeneratedFrameCount() }.getOrDefault(0L)
         val posted = runCatching { NativeBridge.getPostedFrameCount() }.getOrDefault(0L)
-        val latency = runCatching { NativeBridge.getAverageLatencyMs() }.getOrDefault(0.0)
-        val queue = runCatching { NativeBridge.getAverageQueueMs() }.getOrDefault(0.0)
+        val latency = if (silent) 0.0 else runCatching { NativeBridge.getAverageLatencyMs() }.getOrDefault(0.0)
+        val queue = if (silent) 0.0 else runCatching { NativeBridge.getAverageQueueMs() }.getOrDefault(0.0)
 
         if (statsAt > 0L) {
             val dt = max(1L, now - statsAt) / 1000.0
             val rawSource = (unique - statsUnique).coerceAtLeast(0L) / dt
             val rawOutput = (posted - statsPosted).coerceAtLeast(0L) / dt
-            sourceFps = smooth(sourceFps, rawSource)
-            outputFps = smooth(outputFps, rawOutput)
+            zeroSourceTicks = if (rawSource <= 0.0) zeroSourceTicks + 1 else 0
+            zeroOutputTicks = if (rawOutput <= 0.0) zeroOutputTicks + 1 else 0
+            sourceFps = if (zeroSourceTicks >= 2) 0.0 else smooth(sourceFps, rawSource)
+            outputFps = if (zeroOutputTicks >= 2) 0.0 else smooth(outputFps, rawOutput)
         }
         statsUnique = unique
         statsPosted = posted
@@ -394,6 +415,31 @@ class CaptureService : Service() {
         notificationTick++
         if (notificationTick % 5 == 0) updateNotification()
         if (notificationTick % 30 == 0) logPacingSample()
+    }
+
+    /**
+     * The capture can silently stop delivering frames while the game keeps running
+     * (seen on-device: the unique-capture counter freezes, and even a clean engine
+     * restart does not bring it back, so the fault is in the VirtualDisplay /
+     * ImageReader path, not in the engine). Swap a fresh ImageReader onto the
+     * existing VirtualDisplay (Android 14+ allows only one per consent, so it is
+     * reused). Backs off exponentially so a paused or static game is not hammered.
+     */
+    private fun maybeRecoverCapture(now: Long, silentMs: Long) {
+        if (reconfiguring || !sessionActive || tornDown) return
+        val wait = (RECOVER_AFTER_MS shl recoverAttempts.coerceAtMost(4)).coerceAtMost(RECOVER_MAX_WAIT_MS)
+        if (recoverAttempts > 0 && now - lastRecoverAt < wait) return
+        val worker = ioHandler ?: return
+        val vd = virtualDisplay ?: return
+        recoverAttempts++
+        lastRecoverAt = now
+        LogBus.log("capture watchdog: no new frames for ${silentMs / 1000}s, swapping the ImageReader (attempt $recoverAttempts)")
+        val oldReader = imageReader
+        val reader = createReader(captureW, captureH, worker)
+        imageReader = reader
+        runCatching { vd.setSurface(reader.surface) }
+            .onFailure { LogBus.log("capture watchdog: setSurface failed: ${it.message}") }
+        runCatching { oldReader?.close() }
     }
 
     /**
@@ -472,6 +518,7 @@ class CaptureService : Service() {
         }
         mirrorMode = rc > 0
         multiplierChanges++
+        recoverAttempts = 0
         overlay?.rebindOutputSurface()
         lastUnique = -1L
         lastAdvance = SystemClock.elapsedRealtime()
@@ -679,6 +726,7 @@ class CaptureService : Service() {
             )
         }
         applyVsync()
+        recoverAttempts = 0
         overlay?.onGeometryChanged(captureW, captureH)
         overlay?.rebindOutputSurface()
         lastUnique = -1L
@@ -990,6 +1038,9 @@ class CaptureService : Service() {
         private const val DISPLAY_NAME = "LSFG-Mali"
         private const val VIRTUAL_DISPLAY_FLAGS = 16
         private const val STARVE_TIMEOUT_MS = 6000L
+        private const val RECOVER_AFTER_MS = 2500L
+        private const val RECOVER_MAX_WAIT_MS = 30_000L
+        private const val RECOVER_RESET_MS = 5000L
 
         const val ACTION_START = "com.syed.lsfgmali.action.START"
         const val ACTION_STOP = "com.syed.lsfgmali.action.STOP"
